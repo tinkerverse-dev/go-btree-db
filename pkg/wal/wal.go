@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"sync"
 )
@@ -42,7 +44,13 @@ func Open(path string) (*WAL, error) {
 	return &WAL{file: f}, nil
 }
 
-func encodeFrame(rec RecordType, key, val string) []byte {
+func encodeFrame(rec RecordType, key, val string) ([]byte, error) {
+	if len(key) > math.MaxUint16 {
+		return nil, fmt.Errorf("wal key length %d exceeds max %d", len(key), math.MaxUint16)
+	}
+	if len(val) > 1024*1024-7-len(key) {
+		return nil, fmt.Errorf("wal record payload exceeds 1 MiB limit")
+	}
 	var body bytes.Buffer
 	body.WriteByte(byte(rec))
 	_ = binary.Write(&body, binary.LittleEndian, uint16(len(key)))
@@ -56,14 +64,18 @@ func encodeFrame(rec RecordType, key, val string) []byte {
 	copy(frame[4:], payload)
 	crc := crc32.ChecksumIEEE(payload)
 	binary.LittleEndian.PutUint32(frame[4+len(payload):], crc)
-	return frame
+	return frame, nil
 }
 
 // Append writes a checksummed WAL frame and syncs on commit.
 func (w *WAL) Append(rec RecordType, key, val string) error {
+	frame, err := encodeFrame(rec, key, val)
+	if err != nil {
+		return err
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if _, err := w.file.Write(encodeFrame(rec, key, val)); err != nil {
+	if _, err := w.file.Write(frame); err != nil {
 		return err
 	}
 	if rec == RecCommit {

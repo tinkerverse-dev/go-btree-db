@@ -14,11 +14,6 @@ const (
 	kindInternal nodeKind = 2
 )
 
-type leafKV struct {
-	key string
-	val string
-}
-
 type node struct {
 	id       uint32
 	kind     nodeKind
@@ -44,7 +39,6 @@ func (n *node) encodedSize() int {
 }
 
 func (n *node) needsSplit() bool {
-	// Keep nodes cleanly within 4KB page boundary and maintain multi-level split height under moderate loads
 	return n.encodedSize() > pager.PageSize-128 || len(n.keys) > 32
 }
 
@@ -102,22 +96,37 @@ func decodeNode(id uint32, buf []byte) (*node, error) {
 	if kind == kindLeaf {
 		n.values = make([]string, 0, count)
 		for i := 0; i < count; i++ {
+			if pos+6 > len(buf) {
+				return nil, errors.New("corrupt leaf node: truncated record header")
+			}
 			klen := int(binary.LittleEndian.Uint16(buf[pos : pos+2]))
 			vlen := int(binary.LittleEndian.Uint32(buf[pos+2 : pos+6]))
 			pos += 6
+			if klen < 0 || vlen < 0 || pos+klen > len(buf) || pos+klen+vlen > len(buf) {
+				return nil, errors.New("corrupt leaf node: record payload exceeds page bounds")
+			}
 			n.keys = append(n.keys, string(buf[pos:pos+klen]))
 			pos += klen
 			n.values = append(n.values, string(buf[pos:pos+vlen]))
 			pos += vlen
 		}
 	} else if kind == kindInternal {
+		if pos+4 > len(buf) {
+			return nil, errors.New("corrupt internal node: missing leftmost child")
+		}
 		n.children = make([]uint32, 0, count+1)
 		n.children = append(n.children, binary.LittleEndian.Uint32(buf[pos:pos+4]))
 		pos += 4
 		for i := 0; i < count; i++ {
+			if pos+6 > len(buf) {
+				return nil, errors.New("corrupt internal node: truncated entry header")
+			}
 			klen := int(binary.LittleEndian.Uint16(buf[pos : pos+2]))
 			childID := binary.LittleEndian.Uint32(buf[pos+2 : pos+6])
 			pos += 6
+			if klen < 0 || pos+klen > len(buf) {
+				return nil, errors.New("corrupt internal node: key exceeds page bounds")
+			}
 			n.keys = append(n.keys, string(buf[pos:pos+klen]))
 			pos += klen
 			n.children = append(n.children, childID)

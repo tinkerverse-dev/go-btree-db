@@ -2,17 +2,33 @@ package btree
 
 import (
 	"errors"
+	"fmt"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/tinkerverse-dev/go-btree-db/pkg/pager"
 	"github.com/tinkerverse-dev/go-btree-db/pkg/wal"
 )
 
-// KV represents one ordered entry returned by Scan.
+const (
+	MaxKeySize   = 512
+	MaxValueSize = 2048
+)
+
+// KV represents one ordered entry returned by Scan or PrefixScan.
 type KV struct {
 	Key   string
 	Value string
+}
+
+// DBStats summarizes structural metrics of the B+Tree on disk.
+type DBStats struct {
+	Pages         uint32
+	Height        int
+	InternalNodes int
+	LeafNodes     int
+	KeyCount      int
 }
 
 // DB implements a disk-paged B+Tree storage engine protected by a CRC32 WAL.
@@ -56,7 +72,6 @@ func Open(dbPath string) (*DB, error) {
 		}
 	}
 
-	// Replay any committed WAL operations missing from checkpointed pages
 	ops, err := w.RecoverCommitted()
 	if err != nil {
 		_ = db.Close()
@@ -79,6 +94,16 @@ func Open(dbPath string) (*DB, error) {
 		_ = db.checkpointLocked()
 	}
 	return db, nil
+}
+
+func validateEntry(key, value string) error {
+	if len(key) > MaxKeySize {
+		return fmt.Errorf("key length %d exceeds max %d", len(key), MaxKeySize)
+	}
+	if len(value) > MaxValueSize {
+		return fmt.Errorf("value length %d exceeds max %d", len(value), MaxValueSize)
+	}
+	return nil
 }
 
 func (db *DB) loadNode(id uint32) (*node, error) {
@@ -180,10 +205,173 @@ func (db *DB) Scan(startKey, endKey string, limit int) ([]KV, error) {
 	return out, nil
 }
 
+// PrefixScan returns sorted entries whose keys start with prefix up to limit (0 = unlimited).
+func (db *DB) PrefixScan(prefix string, limit int) ([]KV, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed {
+		return nil, errors.New("database is closed")
+	}
+	leaf, err := db.findLeaf(db.pager.RootPage, prefix)
+	if err != nil {
+		return nil, err
+	}
+	var out []KV
+	for leaf != nil {
+		for i, k := range leaf.keys {
+			if k < prefix {
+				continue
+			}
+			if !strings.HasPrefix(k, prefix) {
+				return out, nil
+			}
+			out = append(out, KV{Key: k, Value: leaf.values[i]})
+			if limit > 0 && len(out) >= limit {
+				return out, nil
+			}
+		}
+		if leaf.nextLeaf == 0 {
+			break
+		}
+		leaf, err = db.loadNode(leaf.nextLeaf)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// Stats walks the B+Tree and computes height, node counts, and total key count.
+func (db *DB) Stats() (DBStats, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed {
+		return DBStats{}, errors.New("database is closed")
+	}
+	stats := DBStats{Pages: db.pager.PageCount}
+	var walk func(id uint32, depth int) error
+	walk = func(id uint32, depth int) error {
+		n, err := db.loadNode(id)
+		if err != nil {
+			return err
+		}
+		if n.kind == kindLeaf {
+			stats.LeafNodes++
+			stats.KeyCount += len(n.keys)
+			if depth > stats.Height {
+				stats.Height = depth
+			}
+			return nil
+		}
+		stats.InternalNodes++
+		for _, child := range n.children {
+			if err := walk(child, depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(db.pager.RootPage, 1); err != nil {
+		return DBStats{}, err
+	}
+	return stats, nil
+}
+
+// Verify checks structural B+Tree invariants: uniform leaf depth, key ordering, and leaf linkage.
+func (db *DB) Verify() error {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed {
+		return errors.New("database is closed")
+	}
+	leafDepth := -1
+	var leafOrder []uint32
+	var allTreeKeys []string
+
+	var walk func(id uint32, depth int, minKey string, hasMin bool, maxKey string, hasMax bool) error
+	walk = func(id uint32, depth int, minKey string, hasMin bool, maxKey string, hasMax bool) error {
+		n, err := db.loadNode(id)
+		if err != nil {
+			return err
+		}
+		for i := 1; i < len(n.keys); i++ {
+			if n.keys[i-1] >= n.keys[i] {
+				return fmt.Errorf("page %d has unsorted keys %q >= %q", id, n.keys[i-1], n.keys[i])
+			}
+		}
+		if n.kind == kindLeaf {
+			if leafDepth == -1 {
+				leafDepth = depth
+			} else if depth != leafDepth {
+				return fmt.Errorf("non-uniform leaf depth %d != %d at page %d", depth, leafDepth, id)
+			}
+			for _, k := range n.keys {
+				if hasMin && k < minKey {
+					return fmt.Errorf("leaf %d key %q < separator min %q", id, k, minKey)
+				}
+				if hasMax && k >= maxKey {
+					return fmt.Errorf("leaf %d key %q >= separator max %q", id, k, maxKey)
+				}
+				allTreeKeys = append(allTreeKeys, k)
+			}
+			leafOrder = append(leafOrder, id)
+			return nil
+		}
+		if len(n.children) != len(n.keys)+1 {
+			return fmt.Errorf("internal page %d has %d keys and %d children", id, len(n.keys), len(n.children))
+		}
+		for i, childID := range n.children {
+			cMin, cHasMin := minKey, hasMin
+			cMax, cHasMax := maxKey, hasMax
+			if i > 0 {
+				cMin, cHasMin = n.keys[i-1], true
+			}
+			if i < len(n.keys) {
+				cMax, cHasMax = n.keys[i], true
+			}
+			if err := walk(childID, depth+1, cMin, cHasMin, cMax, cHasMax); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if err := walk(db.pager.RootPage, 1, "", false, "", false); err != nil {
+		return err
+	}
+
+	// Verify nextLeaf chain visits every leaf in exact DFS order
+	if len(leafOrder) > 0 {
+		curID := leafOrder[0]
+		for i, expectedID := range leafOrder {
+			if curID != expectedID {
+				return fmt.Errorf("leaf chain mismatch at index %d: got page %d want %d", i, curID, expectedID)
+			}
+			leaf, err := db.loadNode(curID)
+			if err != nil {
+				return err
+			}
+			curID = leaf.nextLeaf
+		}
+		if curID != 0 {
+			return fmt.Errorf("leaf chain did not terminate at 0, got %d", curID)
+		}
+	}
+	for i := 1; i < len(allTreeKeys); i++ {
+		if allTreeKeys[i-1] >= allTreeKeys[i] {
+			return fmt.Errorf("global leaf order broken: %q >= %q", allTreeKeys[i-1], allTreeKeys[i])
+		}
+	}
+	return nil
+}
+
 // Begin starts an atomic read-write transaction.
 func (db *DB) Begin() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if db.closed {
+		return errors.New("database is closed")
+	}
 	if db.inTx {
 		return errors.New("transaction already active")
 	}
@@ -197,6 +385,9 @@ func (db *DB) Begin() error {
 func (db *DB) Commit() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if db.closed {
+		return errors.New("database is closed")
+	}
 	if !db.inTx {
 		return errors.New("no active transaction")
 	}
@@ -213,6 +404,9 @@ func (db *DB) Commit() error {
 func (db *DB) Rollback() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if db.closed {
+		return errors.New("database is closed")
+	}
 	if !db.inTx {
 		return errors.New("no active transaction")
 	}
@@ -236,6 +430,9 @@ func (db *DB) Rollback() error {
 
 // Put inserts or updates a key/value entry durably.
 func (db *DB) Put(key, value string) error {
+	if err := validateEntry(key, value); err != nil {
+		return err
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if db.closed {
@@ -273,6 +470,9 @@ func (db *DB) Put(key, value string) error {
 
 // Delete removes key if present.
 func (db *DB) Delete(key string) error {
+	if len(key) > MaxKeySize {
+		return fmt.Errorf("key length %d exceeds max %d", len(key), MaxKeySize)
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if db.closed {

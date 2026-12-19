@@ -56,7 +56,12 @@ func Open(path string) (*Pager, error) {
 	p.RootPage = binary.LittleEndian.Uint32(buf[4:8])
 	p.PageCount = binary.LittleEndian.Uint32(buf[8:12])
 	if p.PageCount == 0 {
-		p.PageCount = 1
+		_ = f.Close()
+		return nil, errors.New("corrupt superblock: page count cannot be zero")
+	}
+	if p.RootPage >= p.PageCount {
+		_ = f.Close()
+		return nil, fmt.Errorf("corrupt superblock: root page %d out of range [0, %d)", p.RootPage, p.PageCount)
 	}
 	return p, nil
 }
@@ -80,11 +85,11 @@ func (p *Pager) AllocPage() (uint32, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	id := p.PageCount
-	p.PageCount++
 	zero := make([]byte, PageSize)
 	if _, err := p.file.WriteAt(zero, int64(id)*PageSize); err != nil {
 		return 0, err
 	}
+	p.PageCount++
 	return id, nil
 }
 

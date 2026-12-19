@@ -1,15 +1,20 @@
 package btree_test
 
 import (
+	"encoding/binary"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/tinkerverse-dev/go-btree-db/pkg/btree"
+	"github.com/tinkerverse-dev/go-btree-db/pkg/pager"
 	"github.com/tinkerverse-dev/go-btree-db/pkg/wal"
 )
 
-func TestMultiLevelSplitsPersistenceAndRangeScan(t *testing.T) {
+func TestMultiLevelSplitsPersistenceRangeAndPrefixScan(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	db, err := btree.Open(dbPath)
 	if err != nil {
@@ -17,6 +22,9 @@ func TestMultiLevelSplitsPersistenceAndRangeScan(t *testing.T) {
 	}
 
 	const total = 350
+	if err := db.Begin(); err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
 	for i := total - 1; i >= 0; i-- {
 		k := fmt.Sprintf("item:%04d", i)
 		v := fmt.Sprintf("payload-%d", i*2)
@@ -24,26 +32,47 @@ func TestMultiLevelSplitsPersistenceAndRangeScan(t *testing.T) {
 			t.Fatalf("Put(%s): %v", k, err)
 		}
 	}
-	if db.PageCount() <= 4 {
-		t.Fatalf("expected multi-page splits, got pageCount=%d", db.PageCount())
+	if err := db.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	if err := db.Verify(); err != nil {
+		t.Fatalf("Verify failed after splits: %v", err)
+	}
+	stats, err := db.Stats()
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if stats.Pages <= 4 || stats.Height < 2 || stats.KeyCount != total {
+		t.Fatalf("unexpected B+Tree stats: %+v", stats)
+	}
+
+	// Update existing key & delete one key via standalone auto-commit calls
+	if err := db.Put("item:0299", "updated-299"); err != nil {
+		t.Fatalf("update Put: %v", err)
 	}
 	if err := db.Delete("item:0150"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
+	if err := db.Delete("item:does-not-exist"); err != nil {
+		t.Fatalf("Delete missing key should succeed: %v", err)
+	}
 	_ = db.Close()
 
-	// Reopen from disk and verify values, deletion, and leaf-linked Scan
 	db2, err := btree.Open(dbPath)
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
 	}
 	defer func() { _ = db2.Close() }()
 
+	if err := db2.Verify(); err != nil {
+		t.Fatalf("Verify after reopen: %v", err)
+	}
 	if _, ok, _ := db2.Get("item:0150"); ok {
 		t.Fatal("expected item:0150 to remain deleted after reopen")
 	}
 	val, ok, err := db2.Get("item:0299")
-	if err != nil || !ok || val != "payload-598" {
+	if err != nil || !ok || val != "updated-299" {
 		t.Fatalf("unexpected Get(item:0299): val=%q ok=%v err=%v", val, ok, err)
 	}
 
@@ -54,9 +83,14 @@ func TestMultiLevelSplitsPersistenceAndRangeScan(t *testing.T) {
 	if rows[0].Key != "item:0100" || rows[4].Key != "item:0104" {
 		t.Fatalf("scan ordering broken: %+v", rows)
 	}
+
+	pref, err := db2.PrefixScan("item:001", 0)
+	if err != nil || len(pref) != 10 || pref[0].Key != "item:0010" || pref[9].Key != "item:0019" {
+		t.Fatalf("unexpected PrefixScan: len=%d err=%v", len(pref), err)
+	}
 }
 
-func TestTransactionRollbackAndWALCrashReplay(t *testing.T) {
+func TestTransactionRollbackWALCrashReplayAndErrors(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "tx.db")
 	db, err := btree.Open(dbPath)
 	if err != nil {
@@ -64,22 +98,65 @@ func TestTransactionRollbackAndWALCrashReplay(t *testing.T) {
 	}
 	_ = db.Put("acct:1", "100")
 
+	if err := db.Commit(); err == nil {
+		t.Fatal("Commit without Begin must fail")
+	}
+	if err := db.Rollback(); err == nil {
+		t.Fatal("Rollback without Begin must fail")
+	}
+
 	if err := db.Begin(); err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
+	if err := db.Begin(); err == nil {
+		t.Fatal("nested Begin must fail")
+	}
+	_ = db.Put("acct:1", "50")
 	_ = db.Put("acct:1", "0")
 	_ = db.Put("acct:2", "999")
+	_ = db.Delete("acct:1")
 	if err := db.Rollback(); err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}
 
 	if v, ok, _ := db.Get("acct:1"); !ok || v != "100" {
-		t.Fatalf("rollback failed to restore acct:1, got %q", v)
+		t.Fatalf("rollback failed to restore acct:1, got ok=%v v=%q", ok, v)
 	}
 	if _, ok, _ := db.Get("acct:2"); ok {
 		t.Fatal("rollback failed to undo new key acct:2")
 	}
+
+	// Oversized key/value must be rejected before WAL write
+	if err := db.Put(strings.Repeat("k", btree.MaxKeySize+1), "v"); err == nil {
+		t.Fatal("expected oversized key error")
+	}
+	if err := db.Put("k", strings.Repeat("v", btree.MaxValueSize+1)); err == nil {
+		t.Fatal("expected oversized value error")
+	}
 	_ = db.Close()
+
+	// Closed DB guards on every public method
+	if _, _, err := db.Get("acct:1"); err == nil {
+		t.Fatal("Get on closed DB must fail")
+	}
+	if err := db.Put("a", "b"); err == nil {
+		t.Fatal("Put on closed DB must fail")
+	}
+	if err := db.Delete("a"); err == nil {
+		t.Fatal("Delete on closed DB must fail")
+	}
+	if err := db.Begin(); err == nil {
+		t.Fatal("Begin on closed DB must fail")
+	}
+	if err := db.Commit(); err == nil {
+		t.Fatal("Commit on closed DB must fail")
+	}
+	if err := db.Rollback(); err == nil {
+		t.Fatal("Rollback on closed DB must fail")
+	}
+	if _, err := db.Scan("", "", 0); err == nil {
+		t.Fatal("Scan on closed DB must fail")
+	}
 
 	// Simulate committed WAL records written before page checkpoint
 	w, err := wal.Open(dbPath + ".wal")
@@ -88,8 +165,8 @@ func TestTransactionRollbackAndWALCrashReplay(t *testing.T) {
 	}
 	_ = w.Append(wal.RecBegin, "", "")
 	_ = w.Append(wal.RecPut, "crash:key", "recovered")
+	_ = w.Append(wal.RecDelete, "acct:1", "")
 	_ = w.Append(wal.RecCommit, "", "")
-	// Uncommitted trailing write that must be ignored on recovery
 	_ = w.Append(wal.RecBegin, "", "")
 	_ = w.Append(wal.RecPut, "crash:uncommitted", "bad")
 	_ = w.Close()
@@ -103,7 +180,71 @@ func TestTransactionRollbackAndWALCrashReplay(t *testing.T) {
 	if v, ok, _ := dbRec.Get("crash:key"); !ok || v != "recovered" {
 		t.Fatalf("expected WAL replay of crash:key, got ok=%v v=%q", ok, v)
 	}
+	if _, ok, _ := dbRec.Get("acct:1"); ok {
+		t.Fatal("expected WAL replay of RecDelete for acct:1")
+	}
 	if _, ok, _ := dbRec.Get("crash:uncommitted"); ok {
 		t.Fatal("uncommitted WAL record must not be replayed")
+	}
+}
+
+func TestCorruptLeafPageDoesNotPanic(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "corrupt.db")
+	db, err := btree.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_ = db.Put("a", "1")
+	_ = db.Close()
+
+	// Corrupt page 1 leaf record header so vlen exceeds PageSize
+	raw, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	page1 := raw[pager.PageSize : 2*pager.PageSize]
+	binary.LittleEndian.PutUint16(page1[1:3], 1)     // count = 1
+	binary.LittleEndian.PutUint16(page1[9:11], 5000) // klen > PageSize
+	if err := os.WriteFile(dbPath, raw, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	db2, err := btree.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db2.Close()
+
+	if _, _, err := db2.Get("a"); err == nil {
+		t.Fatal("expected error decoding corrupted leaf page, not nil")
+	}
+}
+
+func TestConcurrentReadersAndWriters(t *testing.T) {
+	db, err := btree.Open(filepath.Join(t.TempDir(), "conc.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				k := fmt.Sprintf("w%d:%02d", id, i)
+				if err := db.Put(k, "val"); err != nil {
+					t.Errorf("Put(%s): %v", k, err)
+				}
+				if _, _, err := db.Get(k); err != nil {
+					t.Errorf("Get(%s): %v", k, err)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if err := db.Verify(); err != nil {
+		t.Fatalf("Verify after concurrent writes: %v", err)
 	}
 }
