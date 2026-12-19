@@ -248,3 +248,107 @@ func TestConcurrentReadersAndWriters(t *testing.T) {
 		t.Fatalf("Verify after concurrent writes: %v", err)
 	}
 }
+
+func TestUncommittedCrashAtomicityAndByteBalancedSplits(t *testing.T) {
+	// 1. Uncommitted writes must NEVER leak to disk on crash/close without Commit
+	crashPath := filepath.Join(t.TempDir(), "crash-atomic.db")
+	db, err := btree.Open(crashPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_ = db.Put("committed", "yes")
+	if err := db.Begin(); err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if err := db.Put("uncommitted", "must-not-persist"); err != nil {
+		t.Fatalf("tx Put: %v", err)
+	}
+	if err := db.Delete("committed"); err != nil {
+		t.Fatalf("tx Delete: %v", err)
+	}
+	// Read-your-own-writes inside open transaction
+	if v, ok, err := db.Get("uncommitted"); err != nil || !ok || v != "must-not-persist" {
+		t.Fatalf("expected uncommitted read inside tx, got ok=%v v=%q err=%v", ok, v, err)
+	}
+	if _, ok, err := db.Get("committed"); err != nil || ok {
+		t.Fatalf("expected committed key hidden by tx delete, got ok=%v err=%v", ok, err)
+	}
+	// Simulate crash by closing without Commit()
+	_ = db.Close()
+
+	db2, err := btree.Open(crashPath)
+	if err != nil {
+		t.Fatalf("reopen after crash: %v", err)
+	}
+	defer db2.Close()
+	if _, ok, _ := db2.Get("uncommitted"); ok {
+		t.Fatal("uncommitted transaction leaked to disk after crash")
+	}
+	if v, ok, _ := db2.Get("committed"); !ok || v != "yes" {
+		t.Fatalf("committed key lost after uncommitted crash: ok=%v v=%q", ok, v)
+	}
+
+	// 2. Asymmetric large entries within MaxKeySize/MaxValueSize must split without 4KB overflow
+	splitPath := filepath.Join(t.TempDir(), "large-split.db")
+	dbs, err := btree.Open(splitPath)
+	if err != nil {
+		t.Fatalf("Open split db: %v", err)
+	}
+	defer dbs.Close()
+	vB := strings.Repeat("B", btree.MaxValueSize)
+	vC := strings.Repeat("C", btree.MaxValueSize)
+	if err := dbs.Put("a", "x"); err != nil {
+		t.Fatalf("Put a: %v", err)
+	}
+	if err := dbs.Put("b", vB); err != nil {
+		t.Fatalf("Put b: %v", err)
+	}
+	if err := dbs.Put("c", vC); err != nil {
+		t.Fatalf("Put c (byte-balanced leaf split): %v", err)
+	}
+	if err := dbs.Verify(); err != nil {
+		t.Fatalf("Verify after large split: %v", err)
+	}
+	if got, ok, err := dbs.Get("c"); err != nil || !ok || got != vC {
+		t.Fatalf("Get(c) mismatch after large split: ok=%v len=%d err=%v", ok, len(got), err)
+	}
+}
+
+func TestCorruptInternalNodeDoesNotPanic(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "corrupt-internal.db")
+	db, err := btree.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// Force at least one internal root node
+	_ = db.Begin()
+	for i := 0; i < 60; i++ {
+		_ = db.Put(fmt.Sprintf("k%03d", i), "payload-data-for-split")
+	}
+	_ = db.Commit()
+	_ = db.Close()
+
+	raw, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	rootPage := binary.LittleEndian.Uint32(raw[4:8])
+	page := raw[int(rootPage)*pager.PageSize : int(rootPage+1)*pager.PageSize]
+	if page[0] != 2 {
+		t.Fatalf("expected internal root node (kind=2), got %d", page[0])
+	}
+	// Corrupt first internal entry key length to exceed page bounds
+	binary.LittleEndian.PutUint16(page[13:15], 5000)
+	if err := os.WriteFile(dbPath, raw, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	db2, err := btree.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer db2.Close()
+	if _, _, err := db2.Get("k010"); err == nil {
+		t.Fatal("expected error decoding corrupted internal root page")
+	}
+}

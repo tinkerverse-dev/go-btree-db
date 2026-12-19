@@ -1,7 +1,9 @@
 package table_test
 
 import (
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/tinkerverse-dev/go-btree-db/pkg/btree"
@@ -101,5 +103,43 @@ func TestTableSchemaValidation(t *testing.T) {
 		if _, err := table.Open(db, bad); err == nil {
 			t.Fatalf("expected schema error for %+v", bad)
 		}
+	}
+}
+
+func TestTableRejectsNulIndexInjectionAndHandlesConcurrency(t *testing.T) {
+	db, err := btree.Open(filepath.Join(t.TempDir(), "conc-table.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+
+	tbl, err := table.Open(db, table.Schema{Name: "users", PrimaryKey: "id", Indexes: []string{"role"}})
+	if err != nil {
+		t.Fatalf("table.Open: %v", err)
+	}
+	if err := tbl.Insert(table.Row{"id": "bad", "role": "admin\x00spoof"}); err == nil {
+		t.Fatal("expected NUL byte in indexed column to be rejected")
+	}
+	if err := tbl.Insert(table.Row{"id": "bad\x00pk", "role": "admin"}); err == nil {
+		t.Fatal("expected NUL byte in primary key to be rejected")
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 6; i++ {
+				pk := fmt.Sprintf("u-%d-%d", id, i)
+				if err := tbl.Upsert(table.Row{"id": pk, "role": "member"}); err != nil {
+					t.Errorf("Upsert %s: %v", pk, err)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	members, err := tbl.FindByIndex("role", "member")
+	if err != nil || len(members) != 24 {
+		t.Fatalf("expected 24 concurrent rows indexed, got %d (err=%v)", len(members), err)
 	}
 }

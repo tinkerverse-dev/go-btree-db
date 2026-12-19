@@ -31,15 +31,20 @@ type DBStats struct {
 	KeyCount      int
 }
 
+type txMutation struct {
+	deleted bool
+	value   string
+}
+
 // DB implements a disk-paged B+Tree storage engine protected by a CRC32 WAL.
 type DB struct {
-	mu      sync.RWMutex
-	pager   *pager.Pager
-	wal     *wal.WAL
-	inTx    bool
-	txOps   []wal.Op
-	undoOps []wal.Op
-	closed  bool
+	mu        sync.RWMutex
+	pager     *pager.Pager
+	wal       *wal.WAL
+	inTx      bool
+	txOps     []wal.Op
+	txOverlay map[string]txMutation
+	closed    bool
 }
 
 // Open opens or initializes a B+Tree database + WAL pair at dbPath / dbPath+".wal".
@@ -91,7 +96,10 @@ func Open(dbPath string) (*DB, error) {
 				}
 			}
 		}
-		_ = db.checkpointLocked()
+		if err := db.checkpointLocked(); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 	return db, nil
 }
@@ -132,12 +140,20 @@ func (db *DB) checkpointLocked() error {
 	return db.wal.Reset()
 }
 
-// Get retrieves value for key if present.
+// Get retrieves value for key if present (including uncommitted writes inside an active transaction).
 func (db *DB) Get(key string) (string, bool, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	if db.closed {
 		return "", false, errors.New("database is closed")
+	}
+	if db.inTx {
+		if m, ok := db.txOverlay[key]; ok {
+			if m.deleted {
+				return "", false, nil
+			}
+			return m.value, true, nil
+		}
 	}
 	return db.getLocked(key)
 }
@@ -169,6 +185,39 @@ func (db *DB) findLeaf(pageID uint32, key string) (*node, error) {
 	return cur, nil
 }
 
+func (db *DB) mergeOverlayRangeLocked(base []KV, matchFn func(k string) bool, limit int) []KV {
+	if !db.inTx || len(db.txOverlay) == 0 {
+		return base
+	}
+	merged := make(map[string]string, len(base)+len(db.txOverlay))
+	for _, kv := range base {
+		merged[kv.Key] = kv.Value
+	}
+	for k, m := range db.txOverlay {
+		if !matchFn(k) {
+			continue
+		}
+		if m.deleted {
+			delete(merged, k)
+		} else {
+			merged[k] = m.value
+		}
+	}
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if limit > 0 && len(keys) > limit {
+		keys = keys[:limit]
+	}
+	out := make([]KV, len(keys))
+	for i, k := range keys {
+		out[i] = KV{Key: k, Value: merged[k]}
+	}
+	return out
+}
+
 // Scan iterates sorted entries within [startKey, endKey] up to limit (0 = unlimited).
 func (db *DB) Scan(startKey, endKey string, limit int) ([]KV, error) {
 	db.mu.RLock()
@@ -180,6 +229,10 @@ func (db *DB) Scan(startKey, endKey string, limit int) ([]KV, error) {
 	if err != nil {
 		return nil, err
 	}
+	scanLimit := limit
+	if db.inTx && len(db.txOverlay) > 0 {
+		scanLimit = 0 // need full range before applying uncommitted overlay and limit
+	}
 	var out []KV
 	for leaf != nil {
 		for i, k := range leaf.keys {
@@ -187,10 +240,12 @@ func (db *DB) Scan(startKey, endKey string, limit int) ([]KV, error) {
 				continue
 			}
 			if endKey != "" && k > endKey {
-				return out, nil
+				return db.mergeOverlayRangeLocked(out, func(key string) bool {
+					return key >= startKey && (endKey == "" || key <= endKey)
+				}, limit), nil
 			}
 			out = append(out, KV{Key: k, Value: leaf.values[i]})
-			if limit > 0 && len(out) >= limit {
+			if scanLimit > 0 && len(out) >= scanLimit {
 				return out, nil
 			}
 		}
@@ -202,7 +257,9 @@ func (db *DB) Scan(startKey, endKey string, limit int) ([]KV, error) {
 			return nil, err
 		}
 	}
-	return out, nil
+	return db.mergeOverlayRangeLocked(out, func(key string) bool {
+		return key >= startKey && (endKey == "" || key <= endKey)
+	}, limit), nil
 }
 
 // PrefixScan returns sorted entries whose keys start with prefix up to limit (0 = unlimited).
@@ -216,6 +273,10 @@ func (db *DB) PrefixScan(prefix string, limit int) ([]KV, error) {
 	if err != nil {
 		return nil, err
 	}
+	scanLimit := limit
+	if db.inTx && len(db.txOverlay) > 0 {
+		scanLimit = 0
+	}
 	var out []KV
 	for leaf != nil {
 		for i, k := range leaf.keys {
@@ -223,10 +284,12 @@ func (db *DB) PrefixScan(prefix string, limit int) ([]KV, error) {
 				continue
 			}
 			if !strings.HasPrefix(k, prefix) {
-				return out, nil
+				return db.mergeOverlayRangeLocked(out, func(key string) bool {
+					return strings.HasPrefix(key, prefix)
+				}, limit), nil
 			}
 			out = append(out, KV{Key: k, Value: leaf.values[i]})
-			if limit > 0 && len(out) >= limit {
+			if scanLimit > 0 && len(out) >= scanLimit {
 				return out, nil
 			}
 		}
@@ -238,7 +301,9 @@ func (db *DB) PrefixScan(prefix string, limit int) ([]KV, error) {
 			return nil, err
 		}
 	}
-	return out, nil
+	return db.mergeOverlayRangeLocked(out, func(key string) bool {
+		return strings.HasPrefix(key, prefix)
+	}, limit), nil
 }
 
 // Stats walks the B+Tree and computes height, node counts, and total key count.
@@ -340,7 +405,6 @@ func (db *DB) Verify() error {
 		return err
 	}
 
-	// Verify nextLeaf chain visits every leaf in exact DFS order
 	if len(leafOrder) > 0 {
 		curID := leafOrder[0]
 		for i, expectedID := range leafOrder {
@@ -365,7 +429,7 @@ func (db *DB) Verify() error {
 	return nil
 }
 
-// Begin starts an atomic read-write transaction.
+// Begin starts a crash-atomic read-write transaction buffered in memory until Commit.
 func (db *DB) Begin() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -377,11 +441,11 @@ func (db *DB) Begin() error {
 	}
 	db.inTx = true
 	db.txOps = nil
-	db.undoOps = nil
-	return db.wal.Append(wal.RecBegin, "", "")
+	db.txOverlay = make(map[string]txMutation)
+	return nil
 }
 
-// Commit logs committed mutations to the WAL, checkpoints B+Tree pages, and clears transaction state.
+// Commit atomically writes buffered mutations to the WAL, applies them to B+Tree pages, and checkpoints.
 func (db *DB) Commit() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -391,16 +455,42 @@ func (db *DB) Commit() error {
 	if !db.inTx {
 		return errors.New("no active transaction")
 	}
+	ops := db.txOps
+	if len(ops) == 0 {
+		db.inTx = false
+		db.txOps = nil
+		db.txOverlay = nil
+		return nil
+	}
+	if err := db.wal.Append(wal.RecBegin, "", ""); err != nil {
+		return err
+	}
+	for _, op := range ops {
+		if err := db.wal.Append(op.Type, op.Key, op.Value); err != nil {
+			return err
+		}
+	}
 	if err := db.wal.Append(wal.RecCommit, "", ""); err != nil {
 		return err
 	}
+	for _, op := range ops {
+		if op.Type == wal.RecPut {
+			if err := db.applyPutLocked(op.Key, op.Value); err != nil {
+				return err
+			}
+		} else if op.Type == wal.RecDelete {
+			if err := db.applyDeleteLocked(op.Key); err != nil {
+				return err
+			}
+		}
+	}
 	db.inTx = false
 	db.txOps = nil
-	db.undoOps = nil
+	db.txOverlay = nil
 	return db.checkpointLocked()
 }
 
-// Rollback reverts all uncommitted operations from the active transaction.
+// Rollback discards all uncommitted operations from the active transaction without modifying disk pages.
 func (db *DB) Rollback() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -410,25 +500,13 @@ func (db *DB) Rollback() error {
 	if !db.inTx {
 		return errors.New("no active transaction")
 	}
-	for i := len(db.undoOps) - 1; i >= 0; i-- {
-		op := db.undoOps[i]
-		if op.Type == wal.RecPut {
-			if err := db.applyPutLocked(op.Key, op.Value); err != nil {
-				return err
-			}
-		} else {
-			if err := db.applyDeleteLocked(op.Key); err != nil {
-				return err
-			}
-		}
-	}
 	db.inTx = false
 	db.txOps = nil
-	db.undoOps = nil
-	return db.checkpointLocked()
+	db.txOverlay = nil
+	return nil
 }
 
-// Put inserts or updates a key/value entry durably.
+// Put inserts or updates a key/value entry durably (or buffers it in an active transaction).
 func (db *DB) Put(key, value string) error {
 	if err := validateEntry(key, value); err != nil {
 		return err
@@ -439,19 +517,9 @@ func (db *DB) Put(key, value string) error {
 		return errors.New("database is closed")
 	}
 	if db.inTx {
-		oldVal, existed, err := db.getLocked(key)
-		if err != nil {
-			return err
-		}
-		if existed {
-			db.undoOps = append(db.undoOps, wal.Op{Type: wal.RecPut, Key: key, Value: oldVal})
-		} else {
-			db.undoOps = append(db.undoOps, wal.Op{Type: wal.RecDelete, Key: key})
-		}
-		if err := db.wal.Append(wal.RecPut, key, value); err != nil {
-			return err
-		}
-		return db.applyPutLocked(key, value)
+		db.txOps = append(db.txOps, wal.Op{Type: wal.RecPut, Key: key, Value: value})
+		db.txOverlay[key] = txMutation{deleted: false, value: value}
+		return nil
 	}
 	if err := db.wal.Append(wal.RecBegin, "", ""); err != nil {
 		return err
@@ -468,7 +536,7 @@ func (db *DB) Put(key, value string) error {
 	return db.checkpointLocked()
 }
 
-// Delete removes key if present.
+// Delete removes key if present (or buffers the deletion in an active transaction).
 func (db *DB) Delete(key string) error {
 	if len(key) > MaxKeySize {
 		return fmt.Errorf("key length %d exceeds max %d", len(key), MaxKeySize)
@@ -479,17 +547,9 @@ func (db *DB) Delete(key string) error {
 		return errors.New("database is closed")
 	}
 	if db.inTx {
-		oldVal, existed, err := db.getLocked(key)
-		if err != nil {
-			return err
-		}
-		if existed {
-			db.undoOps = append(db.undoOps, wal.Op{Type: wal.RecPut, Key: key, Value: oldVal})
-		}
-		if err := db.wal.Append(wal.RecDelete, key, ""); err != nil {
-			return err
-		}
-		return db.applyDeleteLocked(key)
+		db.txOps = append(db.txOps, wal.Op{Type: wal.RecDelete, Key: key})
+		db.txOverlay[key] = txMutation{deleted: true}
+		return nil
 	}
 	if err := db.wal.Append(wal.RecBegin, "", ""); err != nil {
 		return err
@@ -571,7 +631,7 @@ func (db *DB) insertRecursive(pageID uint32, key, val string) (string, uint32, b
 			return "", 0, false, db.saveNode(n)
 		}
 
-		mid := len(n.keys) / 2
+		mid := n.bestLeafSplit()
 		rightID, err := db.pager.AllocPage()
 		if err != nil {
 			return "", 0, false, err
@@ -614,7 +674,7 @@ func (db *DB) insertRecursive(pageID uint32, key, val string) (string, uint32, b
 		return "", 0, false, db.saveNode(n)
 	}
 
-	mid := len(n.keys) / 2
+	mid := n.bestInternalSplit()
 	upKey := n.keys[mid]
 	rightID, err := db.pager.AllocPage()
 	if err != nil {
@@ -653,6 +713,9 @@ func (db *DB) Close() error {
 		return nil
 	}
 	db.closed = true
+	db.inTx = false
+	db.txOps = nil
+	db.txOverlay = nil
 	err1 := db.pager.Close()
 	err2 := db.wal.Close()
 	if err1 != nil {

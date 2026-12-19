@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/tinkerverse-dev/go-btree-db/pkg/btree"
 )
@@ -37,6 +38,7 @@ type Row map[string]string
 
 // Table provides primary-key and secondary-index queries backed by btree.DB.
 type Table struct {
+	mu     sync.Mutex
 	db     *btree.DB
 	schema Schema
 	idxSet map[string]struct{}
@@ -74,11 +76,26 @@ func (t *Table) idxPrefix(col, val string) string {
 }
 
 // Insert inserts a new row atomically with all secondary index entries, rejecting duplicate PKs.
-func (t *Table) Insert(row Row) error {
+func (t *Table) validateRow(row Row) (string, error) {
 	pk := row[t.schema.PrimaryKey]
-	if pk == "" {
-		return fmt.Errorf("missing primary key %q", t.schema.PrimaryKey)
+	if pk == "" || strings.ContainsRune(pk, '\x00') {
+		return "", fmt.Errorf("invalid primary key %q", t.schema.PrimaryKey)
 	}
+	for _, col := range t.schema.Indexes {
+		if val, ok := row[col]; ok && strings.ContainsRune(val, '\x00') {
+			return "", fmt.Errorf("indexed column %q cannot contain NUL byte", col)
+		}
+	}
+	return pk, nil
+}
+
+func (t *Table) Insert(row Row) error {
+	pk, err := t.validateRow(row)
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if _, exists, err := t.db.Get(t.pkKey(pk)); err != nil {
 		return err
 	} else if exists {
@@ -89,10 +106,12 @@ func (t *Table) Insert(row Row) error {
 
 // Upsert inserts or replaces a row atomically, removing any stale secondary index entries.
 func (t *Table) Upsert(row Row) error {
-	pk := row[t.schema.PrimaryKey]
-	if pk == "" {
-		return fmt.Errorf("missing primary key %q", t.schema.PrimaryKey)
+	pk, err := t.validateRow(row)
+	if err != nil {
+		return err
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	oldRow, exists, err := t.Get(pk)
 	if err != nil {
 		return err
@@ -151,6 +170,8 @@ func (t *Table) Get(pk string) (Row, bool, error) {
 
 // Delete removes a row and all of its secondary index entries atomically.
 func (t *Table) Delete(pk string) (bool, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	oldRow, exists, err := t.Get(pk)
 	if err != nil || !exists {
 		return false, err
@@ -191,7 +212,7 @@ func (t *Table) FindByIndex(col, val string) ([]Row, error) {
 		if err != nil {
 			return nil, err
 		}
-		if ok {
+		if ok && row[col] == val {
 			rows = append(rows, row)
 		}
 	}

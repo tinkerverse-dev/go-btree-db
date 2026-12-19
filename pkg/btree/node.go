@@ -42,6 +42,68 @@ func (n *node) needsSplit() bool {
 	return n.encodedSize() > pager.PageSize-128 || len(n.keys) > 32
 }
 
+// bestLeafSplit picks 1 <= mid < len(n.keys) minimizing max(leftEncodedSize, rightEncodedSize).
+func (n *node) bestLeafSplit() int {
+	total := 0
+	for i := range n.keys {
+		total += 6 + len(n.keys[i]) + len(n.values[i])
+	}
+	bestMid := len(n.keys) / 2
+	if bestMid < 1 {
+		bestMid = 1
+	}
+	bestMax := int(^uint(0) >> 1)
+	left := 0
+	for i := 1; i < len(n.keys); i++ {
+		left += 6 + len(n.keys[i-1]) + len(n.values[i-1])
+		right := total - left
+		lSize := 9 + left
+		rSize := 9 + right
+		m := lSize
+		if rSize > m {
+			m = rSize
+		}
+		if m < bestMax {
+			bestMax = m
+			bestMid = i
+		}
+	}
+	return bestMid
+}
+
+// bestInternalSplit picks 1 <= mid < len(n.keys) minimizing max(leftEncodedSize, rightEncodedSize)
+// when n.keys[mid] is promoted to the parent.
+func (n *node) bestInternalSplit() int {
+	total := 0
+	for i := range n.keys {
+		total += 6 + len(n.keys[i])
+	}
+	bestMid := len(n.keys) / 2
+	if bestMid < 1 {
+		bestMid = 1
+	}
+	bestMax := int(^uint(0) >> 1)
+	left := 0
+	for i := 0; i < len(n.keys); i++ {
+		promoted := 6 + len(n.keys[i])
+		if i > 0 && i < len(n.keys)-1 {
+			right := total - left - promoted
+			lSize := 9 + 4 + left
+			rSize := 9 + 4 + right
+			m := lSize
+			if rSize > m {
+				m = rSize
+			}
+			if m < bestMax {
+				bestMax = m
+				bestMid = i
+			}
+		}
+		left += promoted
+	}
+	return bestMid
+}
+
 func (n *node) encode() ([]byte, error) {
 	if n.encodedSize() > pager.PageSize {
 		return nil, errors.New("btree node exceeds 4KB page limit")
@@ -102,7 +164,7 @@ func decodeNode(id uint32, buf []byte) (*node, error) {
 			klen := int(binary.LittleEndian.Uint16(buf[pos : pos+2]))
 			vlen := int(binary.LittleEndian.Uint32(buf[pos+2 : pos+6]))
 			pos += 6
-			if klen < 0 || vlen < 0 || pos+klen > len(buf) || pos+klen+vlen > len(buf) {
+			if klen < 0 || vlen < 0 || uint64(pos)+uint64(klen) > uint64(len(buf)) || uint64(pos)+uint64(klen)+uint64(vlen) > uint64(len(buf)) {
 				return nil, errors.New("corrupt leaf node: record payload exceeds page bounds")
 			}
 			n.keys = append(n.keys, string(buf[pos:pos+klen]))
