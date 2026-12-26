@@ -1,5 +1,8 @@
 # go-btree-db
 
+[![CI](https://github.com/tinkerverse-dev/go-btree-db/actions/workflows/ci.yml/badge.svg)](https://github.com/tinkerverse-dev/go-btree-db/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A persistent disk-paged B+Tree storage engine in pure Go (zero external dependencies) with fixed 4096-byte pages, linked leaf pages for ordered range/prefix scans, a CRC32-checksummed Write-Ahead Log (WAL) for atomic commits and crash recovery, and a relational secondary-index table layer.
 
 ## Architecture
